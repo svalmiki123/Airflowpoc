@@ -1,0 +1,392 @@
+"""
+Finance Master Orchestrator
+
+The master plans the whole cycle for one source (param source_master_id) from config.dag_schedule_config and owns
+WHEN each child run starts, WHAT it waits for, and the stage time limits. The child DAGs own HOW they run
+(target check, run sequence, pipeline parameters, audit).
+
+Each row of dag_schedule_config becomes one task group in this DAG's graph:
+
+    row_<dag_schedule_id>:  plan  >>  wait_for_start  >>  trigger
+
+- plan           due this cycle? (cron fires in the cycle window, else the row is skipped), stage limit and
+                 dependency deadline not passed, the conf for the child. Fails the row with
+                 STAGE_LIMIT_EXCEEDED or DEPENDENCY_TIMEOUT.
+- wait_for_start deferrable wait for the cron time (none when the cron is empty).
+- trigger        starts the row's child DAG (ingestion, Auto Loader or transformation) with target_ids and
+                 waits for it to finish. Capped by min(timeout_seconds, stage limit).
+
+dependency_dag_schedule_id becomes task dependencies between the groups, so Airflow starts a row only when all
+its upstream rows succeeded, marks it upstream_failed (UPSTREAM_FAILED) when one failed, and leaves rows
+that do not depend on the failure running. A row that is not due this cycle does not block its dependents.
+Clearing a failed row in the UI re-runs it and everything after it.
+
+The graph is built when Airflow parses this file, so it comes from a validated snapshot of the table kept in an
+Airflow Variable (common.finance_dag_schedule_config). A change to the table applies from the next cycle:
+sync_schedule_snapshot refreshes the Variable at the end of every run. First deploy: trigger once to build it.
+
+Then the master writes its own row to dev_platform_ca.audit.ingestion_run_audit; every child row links to it
+through parent_audit_run_id. The master owns orchestration only: it does not execute ingestion itself.
+
+Important:
+- The configuration tables are read at task execution time, not during DAG parsing.
+- auth_json is deliberately excluded from XCom and child-DAG configuration. The ADF child reloads it.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from airflow.exceptions import AirflowFailException, AirflowSkipException
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
+from airflow.providers.standard.sensors.date_time import DateTimeSensorAsync
+from airflow.sdk import DAG, Param, TaskGroup, get_current_context, task
+
+from common import finance_audit as audit
+from common import finance_dag_schedule_config as schedule
+from common.finance_airflow_audit import AUDIT_DAG_KWARGS, AUDIT_TASK_CALLBACKS
+from common.finance_config_loader import read_master_configuration
+from common.finance_parameter_builder import central_date, edp_run_id_for
+
+# ---------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------
+
+DAG_ID = "finance_dag_master_orchestrator"
+
+
+VALID_ENVIRONMENTS = {"dev", "qa", "prod"}
+
+# The master's own cadence. One run is one cycle: a row of config.dag_schedule_config starts at its first cron
+# fire time inside [run time, run time + CYCLE_HOURS). The schedule is OFF until MASTER_SCHEDULE_ENABLED is set;
+# until then the master runs only when triggered.
+MASTER_SCHEDULE = "0 0 * * *"
+MASTER_SCHEDULE_ENABLED = False
+CYCLE_HOURS = 24
+
+# Batch ids go into landed file names, so they must stay path-safe.
+SAFE_BATCH_ID = re.compile(r"[A-Za-z0-9_-]+")
+
+# Task states -> audit outcome words of a row.
+SUCCESS = "SUCCESS"
+NOT_DUE = "NOT_DUE"
+
+log = logging.getLogger(__name__)
+
+SNAPSHOT = schedule.load_snapshot()
+ROWS: list[dict[str, Any]] = schedule.snapshot_rows(SNAPSHOT) if SNAPSHOT else []
+
+
+def row_outcome(plan_state: str | None, trigger_state: str | None, plan_code: str | None = None) -> str:
+    """One row's outcome from the states of its plan and trigger tasks.
+
+    plan_code is the failure the plan task recorded (STAGE_LIMIT_EXCEEDED / DEPENDENCY_TIMEOUT)."""
+    if trigger_state == "success":
+        return SUCCESS
+    if plan_state == "failed":
+        return plan_code or "FAILED"
+    if plan_state == "upstream_failed" or trigger_state == "upstream_failed":
+        return schedule.UPSTREAM_FAILED
+    if plan_state == "skipped":
+        return NOT_DUE
+    if trigger_state == "failed":
+        return "FAILED"
+    return str(trigger_state or plan_state or "NOT_RUN").upper()
+
+
+# ---------------------------------------------------------------------
+# Master DAG
+# ---------------------------------------------------------------------
+
+with DAG(
+    dag_id=DAG_ID,
+    description=(
+        "Finance master orchestrator: plans the cycle from dag_schedule_config, starts each child DAG "
+        "(ingestion, Auto Loader, transformation) at its time and after its dependencies, and waits for it."
+    ),
+    doc_md=__doc__,
+    start_date=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    schedule=MASTER_SCHEDULE if MASTER_SCHEDULE_ENABLED else None,
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "owner": "data-platform",
+        "retries": 0,
+        **AUDIT_TASK_CALLBACKS,
+    },
+    **AUDIT_DAG_KWARGS,
+    params={
+        "environment": Param(
+            None,
+            type=["null", "string"],
+            description="Required environment: dev, qa or prod.",
+        ),
+        "source_master_id": Param(
+            None,
+            type=["null", "integer"],
+            description="Required source to run (8 = Finance). Rows of other sources in the table are skipped.",
+        ),
+        "batch_id": Param(
+            None,
+            type=["null", "string"],
+            description="Optional existing batch ID for a rerun; overwrites that batch's files.",
+        ),
+        "pl_run_date": Param(
+            None,
+            type=["null", "string"],
+            description="yyyy-MM-dd; empty = today in US Central time.",
+        ),
+        "dag_schedule_ids": Param(
+            None,
+            type=["null", "string"],
+            description=(
+                "Optional CSV of dag_schedule_id to run; empty = every row due this cycle. "
+                "Rows left out are skipped and do not block their dependents."
+            ),
+        ),
+    },
+    tags=["finance", "master", "ingestion"],
+    is_paused_upon_creation=True,
+) as dag:
+    # -----------------------------------------------------------------
+    # Cycle context
+    # -----------------------------------------------------------------
+
+    @task(task_id="plan_cycle", retries=1, show_return_value_in_logs=False)
+    def plan_cycle() -> dict[str, Any]:
+        """Validate the profile and the snapshot, and fix the cycle every row plans against."""
+        context = get_current_context()
+        params = context.get("params") or {}
+
+        environment = params.get("environment")
+        if not isinstance(environment, str) or environment.strip().lower() not in VALID_ENVIRONMENTS:
+            raise AirflowFailException(f"Invalid environment {environment!r}. Use one of: dev, qa, prod.")
+        environment = environment.strip().lower()
+
+        raw_source = params.get("source_master_id")
+        if isinstance(raw_source, bool) or not isinstance(raw_source, int):
+            raise AirflowFailException(f"source_master_id is required and must be a number, got {raw_source!r}.")
+        source_master_id = raw_source
+
+        supplied_batch_id = (params.get("batch_id") or "").strip()
+        batch_id = supplied_batch_id or edp_run_id_for(context["run_id"])
+        if not SAFE_BATCH_ID.fullmatch(batch_id):
+            raise AirflowFailException(f"batch_id {batch_id!r} may hold only letters, digits, '_' and '-'.")
+
+        pl_run_date = params.get("pl_run_date")
+        run_date = central_date(pl_run_date)
+
+        try:
+            # Fails if the source master is missing or inactive for this environment.
+            master = read_master_configuration(source_master_id, environment)
+        except ValueError as error:
+            raise AirflowFailException(str(error)) from error
+
+        dag_run = context.get("dag_run")
+        cycle_start = (getattr(dag_run, "run_after", None) or audit.utc_now()).replace(second=0, microsecond=0)
+        cycle_end = cycle_start + timedelta(hours=CYCLE_HOURS)
+
+        if not SNAPSHOT:
+            log.warning("No schedule snapshot yet (Variable %s): the graph has no rows. "
+                        "sync_schedule_snapshot builds it at the end of this run.", schedule.SNAPSHOT_VARIABLE)
+        mine = [row for row in ROWS if row["source_master_id"] == source_master_id]
+        if SNAPSHOT and not mine:
+            raise AirflowFailException(f"No dag_schedule_config rows for source_master_id {source_master_id}.")
+        problems = schedule.validate_cycle(mine, cycle_start, cycle_end)
+        if problems:
+            raise AirflowFailException(f"{schedule.SCHEDULE_TABLE} cannot run in this cycle:\n" + "\n".join(problems))
+
+        requested = [part.strip() for part in (params.get("dag_schedule_ids") or "").split(",") if part.strip()]
+        unknown = sorted(set(requested) - {row["dag_schedule_id"] for row in mine})
+        if unknown:
+            raise AirflowFailException("dag_schedule_ids not in the schedule snapshot: " + ", ".join(unknown))
+
+        log.info("source_master_id=%s (%s) environment=%s batch_id=%s run_date=%s cycle %s .. %s: %d schedule row(s)%s",
+                 master["source_master_id"], master["source_system_code"], environment, batch_id, run_date,
+                 cycle_start.isoformat(), cycle_end.isoformat(), len(mine),
+                 f", only {requested}" if requested else "")
+
+        return {
+            "environment": environment,
+            "source_master_id": source_master_id,
+            "run_date": run_date,
+            "pl_run_date": pl_run_date,
+            "pl_edp_run_id": batch_id,
+            "parent_audit_run_id": audit.new_audit_id(),  # the master's own audit row id
+            "source_system_code": master["source_system_code"],
+            "master_start_ts": audit.utc_now().isoformat(),
+            "master_dag_run_id": context["run_id"],
+            "cycle_start": cycle_start.isoformat(),
+            "cycle_end": cycle_end.isoformat(),
+            "selected": requested or None,
+        }
+
+    cycle = plan_cycle()
+
+    # -----------------------------------------------------------------
+    # One task group per schedule row
+    # -----------------------------------------------------------------
+
+    def build_row(row: dict[str, Any]) -> TaskGroup:
+        schedule_id = row["dag_schedule_id"]
+        child_dag_id = row["dag_id"]
+
+        with TaskGroup(group_id=f"row_{schedule_id}") as group:
+
+            @task(task_id="plan", trigger_rule="none_failed", multiple_outputs=True, show_return_value_in_logs=False)
+            def plan_row(ctx: dict[str, Any]) -> dict[str, Any]:
+                if row["source_master_id"] != ctx["source_master_id"]:
+                    raise AirflowSkipException(f"Row {schedule_id} belongs to source {row['source_master_id']}.")
+                if ctx["selected"] and schedule_id not in ctx["selected"]:
+                    raise AirflowSkipException(f"Row {schedule_id} is not in dag_schedule_ids.")
+                cycle_start = datetime.fromisoformat(ctx["cycle_start"])
+                now = audit.utc_now()
+                planned = schedule.plan_row(row, cycle_start, datetime.fromisoformat(ctx["cycle_end"]), now)
+                if planned.start_at is None:
+                    raise AirflowSkipException(f"Row {schedule_id}: cron does not fire in this cycle.")
+
+                ti = get_current_context()["ti"]
+                for code, deadline in ((schedule.STAGE_LIMIT_EXCEEDED, planned.stage_deadline),
+                                       (schedule.DEPENDENCY_TIMEOUT, planned.dependency_deadline)):
+                    if deadline is not None and now >= deadline:
+                        ti.xcom_push(key="outcome", value=code)
+                        raise AirflowFailException(
+                            f"{code}: row {schedule_id} ({child_dag_id}) could start only at {now.isoformat()}, "
+                            f"after its deadline {deadline.isoformat()}."
+                        )
+
+                return {
+                    "start_at": planned.start_at.isoformat(),
+                    "conf": {
+                        "dag_schedule_id": int(schedule_id),
+                        "source_master_id": ctx["source_master_id"],
+                        "target_ids": row["target_ids"],
+                        "timeout_seconds": planned.timeout_seconds,
+                        "cycle_ts": ctx["cycle_start"],
+                        "environment": ctx["environment"],
+                        "run_date": ctx["run_date"],
+                        "pl_run_date": ctx["pl_run_date"],
+                        "pl_edp_run_id": ctx["pl_edp_run_id"],
+                        "parent_audit_run_id": ctx["parent_audit_run_id"],
+                        "master_dag_run_id": ctx["master_dag_run_id"],
+                        "source_system_code": ctx["source_system_code"],
+                    },
+                }
+
+            planned_row = plan_row(cycle)
+
+            # Deferrable: holds no worker slot until the row's start time (immediate when already past).
+            # target_time is type-checked when the DAG is parsed, so it cannot be another task's output (an XComArg).
+            # A template string passes that check and is rendered at run time from the plan task's start_at.
+            wait_for_start = DateTimeSensorAsync(
+                task_id="wait_for_start",
+                target_time=f"{{{{ ti.xcom_pull(task_ids='row_{schedule_id}.plan', key='start_at') }}}}",
+            )
+
+            trigger = TriggerDagRunOperator(
+                task_id="trigger",
+                trigger_dag_id=child_dag_id,
+                # One child run per row and master run; a cleared task resets and reruns it.
+                trigger_run_id=f"{{{{ run_id }}}}__row{schedule_id}",
+                conf=planned_row["conf"],
+                wait_for_completion=True,
+                allowed_states=["success"],
+                failed_states=["failed"],
+                poke_interval=60,
+                # Not deferrable until a triggerer is confirmed for ingestion; the transformation already needs one.
+                deferrable=child_dag_id == schedule.TRANSFORM_DAG,
+                reset_dag_run=True,
+                retries=0,
+                # The row's own timeout or its stage limit, whichever is shorter.
+                execution_timeout=timedelta(seconds=schedule.run_timeout_seconds(row)),
+            )
+            planned_row >> wait_for_start >> trigger
+        return group
+
+    groups = {row["dag_schedule_id"]: build_row(row) for row in ROWS}
+    for row in ROWS:
+        cycle >> groups[row["dag_schedule_id"]]
+        for dependency in row["depends_on"]:
+            groups[dependency] >> groups[row["dag_schedule_id"]]
+
+    # -----------------------------------------------------------------
+    # Close-out: refresh the snapshot, then report and write the master's audit row
+    # -----------------------------------------------------------------
+
+    # Runs last so the graph cannot change under a running cycle; the new snapshot applies from the next cycle.
+    @task(task_id="sync_schedule_snapshot", trigger_rule="all_done")
+    def sync_schedule_snapshot() -> dict[str, Any]:
+        try:
+            snapshot = schedule.build_snapshot(schedule.read_schedule_rows())
+        except ValueError as error:
+            # The previous snapshot stays in force; fix the config table and rerun this task.
+            raise AirflowFailException(str(error)) from error
+        changed = schedule.save_snapshot(snapshot)
+        log.info("Schedule snapshot %s (%d rows): %s.", snapshot["snapshot_id"], len(snapshot["rows"]),
+                 "updated, applies from the next cycle" if changed else "unchanged")
+        return {"snapshot_id": snapshot["snapshot_id"], "rows": len(snapshot["rows"]), "changed": changed}
+
+    sync = sync_schedule_snapshot()
+    cycle >> sync
+    for group in groups.values():
+        group >> sync
+
+    # Always runs; the only leaf, so it decides the master run's final state.
+    @task(task_id="write_master_audit", trigger_rule="all_done")
+    def write_master_audit() -> None:
+        context = get_current_context()
+        ti, run_id = context["ti"], context["run_id"]
+        # Pulled, not passed as an argument, because a failed plan_cycle pushes no XCom.
+        ctx = ti.xcom_pull(task_ids="plan_cycle")
+        if not ctx:
+            raise AirflowFailException("plan_cycle failed: nothing was planned or started.")
+
+        ids = [row["dag_schedule_id"] for row in ROWS if row["source_master_id"] == ctx["source_master_id"]]
+        task_ids = [f"row_{i}.{name}" for i in ids for name in ("plan", "trigger")]
+        all_states = ti.get_task_states(dag_id=DAG_ID, task_ids=task_ids, run_ids=[run_id]) if ids else {}
+        states = (all_states or {}).get(run_id, {})
+        outcomes: dict[str, str] = {}
+        for schedule_id in ids:
+            code = ti.xcom_pull(task_ids=f"row_{schedule_id}.plan", key="outcome")
+            outcomes[schedule_id] = row_outcome(
+                states.get(f"row_{schedule_id}.plan"), states.get(f"row_{schedule_id}.trigger"), code
+            )
+        sync_state = (ti.get_task_states(dag_id=DAG_ID, task_ids=["sync_schedule_snapshot"], run_ids=[run_id]) or {}
+                      ).get(run_id, {}).get("sync_schedule_snapshot")
+
+        ran = {i: o for i, o in outcomes.items() if o != NOT_DUE}
+        bad = {i: o for i, o in ran.items() if o != SUCCESS}
+        if bad and not any(o == SUCCESS for o in ran.values()):
+            status = audit.FAILED
+        elif bad or sync_state == "failed":
+            status = audit.PARTIAL
+        else:
+            status = audit.SUCCEEDED
+
+        audit.write_audit(
+            audit_run_id=ctx["parent_audit_run_id"],
+            ingestion_type=audit.MASTER,
+            source_system=ctx["source_system_code"],
+            source_type="profile",
+            source_object=DAG_ID,
+            run_status=status,
+            run_start_ts=datetime.fromisoformat(ctx["master_start_ts"]),
+            run_end_ts=audit.utc_now(),
+            source_record_count=len(ran),
+            target_record_count=len(ran) - len(bad),
+            watermark_column=audit.BATCH_WATERMARK,
+            watermark_end=ctx["pl_edp_run_id"],
+            run_parameters={k: ctx[k] for k in
+                            ("source_master_id", "environment", "run_date", "pl_run_date", "pl_edp_run_id")},
+            details={"row_outcomes": outcomes, "snapshot_sync": sync_state, "airflow_run_id": run_id,
+                     "cycle_start": ctx["cycle_start"], "cycle_end": ctx["cycle_end"]},
+        )
+        if status != audit.SUCCEEDED:
+            raise AirflowFailException(
+                f"Master run {status}: rows not successful={bad or 'none'}, snapshot sync={sync_state}"
+            )
+
+    sync >> write_master_audit()
